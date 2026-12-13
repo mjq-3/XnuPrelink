@@ -296,7 +296,6 @@ class Emit:
 
     def place_kernel(self):
         """Copy the native kernel after the original file, slid above every original segment."""
-        self.retarget_data_chain_table()
         native_end = max(s['fileoff'] + s['filesize'] for s in self.native.segments if s['filesize'])
         self.fileoff = (len(self.data) + PAGE - 1) & ~(PAGE - 1)
         # Root __LINKEDIT grows over the appended file bytes. Reserve its entire
@@ -321,51 +320,6 @@ class Emit:
             start, end = (start + self.slide) & ((1 << 64) - 1), (end + self.slide) & ((1 << 64) - 1)
             if any(b < end and start < e for b, e in self.old_ranges + ranges(self.cache.segments)):
                 raise ValueError(f'Native segment {start:#x} collides with the original collection')
-
-    def retarget_data_chain_table(self):
-        """Follow a moved __DATA in the chained-fixup table.
-
-        fileset_layout may shift roots['__DATA'].va by UNIXNU_KLD_SLACK to widen the
-        native __KLD window. ChainReader matches a table to a segment with
-
-            segment = next(s for s in image.segments if s['va'] - image.base == segment_offset)
-
-        so the on-disk segment_offset has to follow va, while __DATA.fileoff stays put
-        (ChainReader reads the fixup words from fileoff, so the bytes must not move).
-        Rewrite the record in self.cache.data in place: it is the buffer ChainReader
-        is later constructed from.
-        """
-        slack = getattr(getattr(self, 'layout', None), 'kld_slack', 0)
-        if not slack:
-            return
-        import struct as _struct
-        cache = self.cache
-        found = cache.command(LC_DYLD_CHAINED_FIXUPS)
-        if found is None:
-            raise ValueError('UNIXNU_KLD_SLACK needs a chained-fixup table to retarget')
-        dataoff, _ = _struct.unpack_from('<II', cache.data, found[0] + 8)
-        _, starts_offset, _, _, imports, _, _ = _struct.unpack_from('<7I', cache.data, dataoff)
-        if imports:
-            raise ValueError('Chained fixup imports are not supported')
-        table = dataoff + starts_offset
-        count, = _struct.unpack_from('<I', cache.data, table)
-        data_segment = next((s for s in cache.segments if s['name'] == '__DATA'), None)
-        if data_segment is None:
-            raise ValueError('No __DATA segment to retarget')
-        wanted = data_segment['va'] - cache.base
-        for index in range(count):
-            relative, = _struct.unpack_from('<I', cache.data, table + 4 + 4 * index)
-            if not relative:
-                continue
-            at = table + relative
-            offset, = _struct.unpack_from('<Q', cache.data, at + 8)
-            if offset == wanted - slack:
-                if not isinstance(cache.data, (bytearray, memoryview)):
-                    raise ValueError('Kernelcache buffer is read-only; cannot retarget the chain table')
-                _struct.pack_into('<Q', cache.data, at + 8, wanted)
-                self.report['data_chain_table_retargeted'] = 1
-                return
-        raise ValueError(f'No chained-fixup table names __DATA at {wanted - slack:#x}')
 
     def rewrite_native_chains(self):
         """The native kernel's own format 7 fixups become format 8 words in the copy."""
