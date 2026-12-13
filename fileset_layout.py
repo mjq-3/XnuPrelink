@@ -126,7 +126,12 @@ class Layout:
             if slack % 0x4000:
                 raise ValueError('UNIXNU_KLD_SLACK must be a multiple of 0x4000')
             self.roots['__DATA']['va'] += slack
+            # __LINKEDIT's size is recomputed later as (cursor - fileoff), and the
+            # stock layout keeps va - cache.base == fileoff. Moving va without moving
+            # fileoff inflates size by slack and pushes the segment's end into
+            # __PRELINK_INFO, which validate() rejects as 'Root mappings overlap'.
             self.roots['__LINKEDIT']['va'] += slack
+            self.roots['__LINKEDIT']['fileoff'] += slack
             self.cursor += slack
         if code_end > self.roots['__DATA']['va']:
             raise ValueError('Native code would collide with collection data')
