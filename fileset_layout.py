@@ -4,6 +4,7 @@ The v2 record grammar is documented by Apple's dyld mach_o/SplitSeg.cpp.
 Section zero denotes the Mach-O header; other ordinals follow load-command order.
 """
 from collections import Counter
+import os
 import struct
 
 PAGE = 0x4000
@@ -111,6 +112,22 @@ class Layout:
         code_end = self.end('__KLD')
         # The old kernel boot segment and prelink XML are replaceable, provided
         # no retained kext uses them. Move XML into its own mapping below.
+        #
+        # UNIXNU_KLD_SLACK widens the native __KLD window: the whole tail block
+        # (__DATA, __LINKEDIT and the allocator cursor that places __LINKINFO,
+        # __LINKEDIT and __PRELINK_INFO) slides forward by that many bytes while
+        # __TEXT_EXEC keeps its original end, so the gap native code may use grows
+        # by exactly the slack. Everything inside the tail keeps its relative
+        # distance, and the kernel VA space beyond __LINKEDIT is empty, so the
+        # shift is safe. Set it in the board or environment only when the native
+        # segments overflow the stock 24A446 window.
+        slack = int(os.environ.get('UNIXNU_KLD_SLACK', '0') or '0')
+        if slack:
+            if slack % 0x4000:
+                raise ValueError('UNIXNU_KLD_SLACK must be a multiple of 0x4000')
+            self.roots['__DATA']['va'] += slack
+            self.roots['__LINKEDIT']['va'] += slack
+            self.cursor += slack
         if code_end > self.roots['__DATA']['va']:
             raise ValueError('Native code would collide with collection data')
         self.roots.pop('__TEXT_BOOT_EXEC', None)
