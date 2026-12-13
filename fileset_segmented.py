@@ -33,6 +33,7 @@ class SegmentedEmit(Emit):
 
     def place_kernel(self):
         self.layout = Layout(self.cache, self.native, self.closure)
+        self.retarget_data_chain_table()
         self.report['segment_layout'] = self.layout.describe()
         self.fileoff = self.layout.placements['__TEXT'] - self.cache.base
         self.data.extend(bytes(self.layout.size - len(self.data)))
@@ -49,6 +50,50 @@ class SegmentedEmit(Emit):
         self.data[new_info['fileoff']:new_info['fileoff'] + new_info['filesize']] = \
             self.cache.data[old_info['fileoff']:old_info['fileoff'] + old_info['filesize']]
         self.table_cursor = self.layout.table_begin
+
+    def retarget_data_chain_table(self):
+        """Follow a moved __DATA in the chained-fixup table.
+
+        fileset_layout shifts roots['__DATA'].va by UNIXNU_KLD_SLACK to widen the
+        native __KLD window. ChainReader matches a table to a segment with
+
+            segment = next(s for s in image.segments if s['va'] - image.base == segment_offset)
+
+        so the on-disk segment_offset must follow va, while __DATA.fileoff stays put:
+        ChainReader reads the fixup words from fileoff, so those bytes must not move.
+        The record is rewritten in self.cache.data, which is the buffer ChainReader is
+        constructed from in rebuild_linkedit.
+        """
+        slack = getattr(self.layout, 'kld_slack', 0)
+        if not slack:
+            return
+        cache = self.cache
+        found = cache.command(LC_DYLD_CHAINED_FIXUPS)
+        if found is None:
+            raise ValueError('UNIXNU_KLD_SLACK needs a chained-fixup table to retarget')
+        if not isinstance(cache.data, (bytearray, memoryview)):
+            raise ValueError('Kernelcache buffer is read-only; cannot retarget the chain table')
+        dataoff, _ = struct.unpack_from('<II', cache.data, found[0] + 8)
+        _, starts_offset, _, _, imports, _, _ = struct.unpack_from('<7I', cache.data, dataoff)
+        if imports:
+            raise ValueError('Chained fixup imports are not supported')
+        table = dataoff + starts_offset
+        count, = struct.unpack_from('<I', cache.data, table)
+        data_segment = next((s for s in cache.segments if s['name'] == '__DATA'), None)
+        if data_segment is None:
+            raise ValueError('No __DATA segment to retarget')
+        wanted = data_segment['va'] - cache.base
+        for index in range(count):
+            relative, = struct.unpack_from('<I', cache.data, table + 4 + 4 * index)
+            if not relative:
+                continue
+            at = table + relative
+            offset, = struct.unpack_from('<Q', cache.data, at + 8)
+            if offset == wanted - slack:
+                struct.pack_into('<Q', cache.data, at + 8, wanted)
+                self.report['data_chain_table_retargeted'] = 1
+                return
+        raise ValueError(f'No chained-fixup table names __DATA at {wanted - slack:#x}')
 
     def append_table(self, blob):
         at = align(self.table_cursor, 16)
