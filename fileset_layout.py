@@ -113,23 +113,31 @@ class Layout:
         # The old kernel boot segment and prelink XML are replaceable, provided
         # no retained kext uses them. Move XML into its own mapping below.
         #
-        # UNIXNU_KLD_SLACK widens the native __KLD window: the whole tail block
-        # (__DATA, __LINKEDIT and the allocator cursor that places __LINKINFO,
-        # __LINKEDIT and __PRELINK_INFO) slides forward by that many bytes while
-        # __TEXT_EXEC keeps its original end, so the gap native code may use grows
-        # by exactly the slack. Everything inside the tail keeps its relative
-        # distance, and the kernel VA space beyond __LINKEDIT is empty, so the
-        # shift is safe. Set it in the board or environment only when the native
-        # segments overflow the stock 24A446 window.
+        # UNIXNU_KLD_SLACK widens the native __KLD window. __KLD is bounded by
+        # roots['__DATA'].va, so the tail has to move:
+        #
+        #   __DATA      va moves, fileoff stays. fileset_emit.ChainReader reads the
+        #               chained-fixup bytes from fileoff, so the bytes must not move,
+        #               but the table entry that names __DATA is matched by
+        #               (va - cache.base) and therefore has to follow va. That rewrite
+        #               happens in fileset_emit.place_kernel, driven by self.kld_slack.
+        #   __LINKEDIT  no chained-fixup table, so va and fileoff move together and
+        #               size = cursor - fileoff is unchanged.
+        #   cursor      moves so __LINKINFO / __PRELINK_INFO land after the new tail.
+        #
+        # cache.segments must move with roots['__DATA']: fileset_segmented rebuilds
+        # each fixup site as segment['va'] + page * PAGE + offset from that list, and
+        # a stale va puts every site outside the moved root ('Fixup is not within one
+        # root mapping').
         slack = int(os.environ.get('UNIXNU_KLD_SLACK', '0') or '0')
+        self.kld_slack = slack
         if slack:
             if slack % 0x4000:
                 raise ValueError('UNIXNU_KLD_SLACK must be a multiple of 0x4000')
             self.roots['__DATA']['va'] += slack
-            # __LINKEDIT's size is recomputed later as (cursor - fileoff), and the
-            # stock layout keeps va - cache.base == fileoff. Moving va without moving
-            # fileoff inflates size by slack and pushes the segment's end into
-            # __PRELINK_INFO, which validate() rejects as 'Root mappings overlap'.
+            for segment in self.cache.segments:
+                if segment['name'] == '__DATA':
+                    segment['va'] += slack
             self.roots['__LINKEDIT']['va'] += slack
             self.roots['__LINKEDIT']['fileoff'] += slack
             self.cursor += slack
